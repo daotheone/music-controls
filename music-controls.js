@@ -383,14 +383,37 @@
       })();
     };
   }
+  var MARQUEE_MS = 300;
+  var MARQUEE_HOLD = 7;
+  var MARQUEE_GAP = "     ";
+  var marqueeStep = 0;
+  var marqueeFor;
+  function overflows(text) {
+    return [...text].length > WRAP_CHARS;
+  }
+  function marquee(text) {
+    if (!overflows(text)) return text;
+    const loop = [...text, ...MARQUEE_GAP];
+    const offset = Math.max(0, marqueeStep % (loop.length + MARQUEE_HOLD) - MARQUEE_HOLD);
+    return [...loop, ...loop].slice(offset, offset + WRAP_CHARS).join("");
+  }
+  function playerText(track) {
+    const album = track.album?.name;
+    return { title: track.name, subtitle: `by ${artists(track)}${album ? ` \xB7 on ${album}` : ""}` };
+  }
   function playerContent() {
     const track = state?.item;
     if (!state || !track) return null;
     const at = position();
-    const album = track.album?.name;
+    const key = trackKey(track);
+    if (key !== marqueeFor) {
+      marqueeFor = key;
+      marqueeStep = 0;
+    }
+    const { title, subtitle } = playerText(track);
     return {
-      title: track.name,
-      subtitle: `by ${artists(track)}${album ? ` \xB7 on ${album}` : ""}`,
+      title: marquee(title),
+      subtitle: marquee(subtitle),
       progress: {
         value: track.duration_ms > 0 ? at / track.duration_ms : 0,
         start: clock(at),
@@ -503,6 +526,19 @@
       await phoenix.sleep(TICK_MS);
     }
   }
+  async function scroll() {
+    if (!DRAWS) return;
+    while (running) {
+      await phoenix.sleep(MARQUEE_MS);
+      const track = state?.item;
+      if (!player || !settings.showSpotifyControls || !track || idle()) continue;
+      const { title, subtitle } = playerText(track);
+      if (!overflows(title) && !overflows(subtitle)) continue;
+      marqueeStep++;
+      player.update(playerContent());
+    }
+  }
   rebuild();
   void watch();
+  void scroll();
 })();

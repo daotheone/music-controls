@@ -504,14 +504,45 @@ function press(run: () => Promise<void>) {
   };
 }
 
+// The player's title and artist line scroll sideways when they don't fit, a step every
+// MARQUEE_MS, resting at the start for MARQUEE_HOLD steps each time round.
+const MARQUEE_MS = 300;
+const MARQUEE_HOLD = 7;
+const MARQUEE_GAP = "     ";
+let marqueeStep = 0;
+// The song the scroll belongs to, so a new song starts from its beginning.
+let marqueeFor: string | undefined;
+
+function overflows(text: string): boolean {
+  return [...text].length > WRAP_CHARS;
+}
+
+// A WRAP_CHARS window onto `text` looping round, or `text` itself when it fits.
+function marquee(text: string): string {
+  if (!overflows(text)) return text;
+  const loop = [...text, ...MARQUEE_GAP];
+  const offset = Math.max(0, (marqueeStep % (loop.length + MARQUEE_HOLD)) - MARQUEE_HOLD);
+  return [...loop, ...loop].slice(offset, offset + WRAP_CHARS).join("");
+}
+
+function playerText(track: Track): { title: string; subtitle: string } {
+  const album = track.album?.name;
+  return { title: track.name, subtitle: `by ${artists(track)}${album ? ` · on ${album}` : ""}` };
+}
+
 function playerContent(): Phoenix.UserPanel | null {
   const track = state?.item;
   if (!state || !track) return null;
   const at = position();
-  const album = track.album?.name;
+  const key = trackKey(track);
+  if (key !== marqueeFor) {
+    marqueeFor = key;
+    marqueeStep = 0;
+  }
+  const { title, subtitle } = playerText(track);
   return {
-    title: track.name,
-    subtitle: `by ${artists(track)}${album ? ` · on ${album}` : ""}`,
+    title: marquee(title),
+    subtitle: marquee(subtitle),
     progress: {
       value: track.duration_ms > 0 ? at / track.duration_ms : 0,
       start: clock(at),
@@ -642,5 +673,21 @@ async function watch() {
   }
 }
 
+// Moves the player's marquee on between the loop's ticks, redrawing only the player and only
+// while its text overflows.
+async function scroll() {
+  if (!DRAWS) return;
+  while (running) {
+    await phoenix.sleep(MARQUEE_MS);
+    const track = state?.item;
+    if (!player || !settings.showSpotifyControls || !track || idle()) continue;
+    const { title, subtitle } = playerText(track);
+    if (!overflows(title) && !overflows(subtitle)) continue;
+    marqueeStep++;
+    player.update(playerContent());
+  }
+}
+
 rebuild();
 void watch();
+void scroll();
