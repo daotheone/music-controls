@@ -383,8 +383,8 @@
       })();
     };
   }
-  var MARQUEE_MS = 300;
-  var MARQUEE_HOLD = 7;
+  var MARQUEE_MS = 150;
+  var MARQUEE_HOLD = Math.round(2e3 / MARQUEE_MS);
   var MARQUEE_GAP = "     ";
   var marqueeStep = 0;
   var marqueeFor;
@@ -528,8 +528,11 @@
   }
   async function scroll() {
     if (!DRAWS) return;
+    let due = Date.now();
     while (running) {
-      await phoenix.sleep(MARQUEE_MS);
+      due += MARQUEE_MS;
+      if (due < Date.now()) due = Date.now() + MARQUEE_MS;
+      await phoenix.sleep(due - Date.now());
       const track = state?.item;
       if (!player || !settings.showSpotifyControls || !track || idle()) continue;
       const { title, subtitle } = playerText(track);

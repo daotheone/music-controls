@@ -505,9 +505,10 @@ function press(run: () => Promise<void>) {
 }
 
 // The player's title and artist line scroll sideways when they don't fit, a step every
-// MARQUEE_MS, resting at the start for MARQUEE_HOLD steps each time round.
-const MARQUEE_MS = 300;
-const MARQUEE_HOLD = 7;
+// MARQUEE_MS, resting at the start for MARQUEE_HOLD steps each time round. The panel only
+// takes text, so a step is a whole character; short, evenly spaced steps read smoothest.
+const MARQUEE_MS = 150;
+const MARQUEE_HOLD = Math.round(2_000 / MARQUEE_MS);
 const MARQUEE_GAP = "     ";
 let marqueeStep = 0;
 // The song the scroll belongs to, so a new song starts from its beginning.
@@ -677,8 +678,13 @@ async function watch() {
 // while its text overflows.
 async function scroll() {
   if (!DRAWS) return;
+  // Steps keep to a fixed beat, so a late wake-up or a slow update doesn't push the rest back.
+  let due = Date.now();
   while (running) {
-    await phoenix.sleep(MARQUEE_MS);
+    due += MARQUEE_MS;
+    // After a long stall (a suspended machine), start the beat over rather than catch up.
+    if (due < Date.now()) due = Date.now() + MARQUEE_MS;
+    await phoenix.sleep(due - Date.now());
     const track = state?.item;
     if (!player || !settings.showSpotifyControls || !track || idle()) continue;
     const { title, subtitle } = playerText(track);
