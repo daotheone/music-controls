@@ -8,6 +8,17 @@ A [Sunbird](https://github.com/sunbird-tools/sunbird) plugin that puts Spotify c
 - hides itself after you've been paused for a while (you pick how long)
 - follows your Discord theme
 
+## Not possible yet
+
+These need things Sunbird doesn't give plugins yet, so they may come once it does:
+
+- album art (plugins can't draw images in panels yet)
+- seeking by clicking the bar, and a volume slider (no clickable bars or sliders yet)
+- controls that only show on hover (plugins can't tell when you're hovering)
+- opening the song in the Spotify app (only web and Discord links can be opened)
+- Tidal support (needs a connection type plugins don't have yet)
+- phones (the panel only exists on desktop)
+
 ## Install
 
 Needs Sunbird `2026.11.29.2238` or newer, on desktop (Windows, Linux or macOS). Older builds refuse to load it.
