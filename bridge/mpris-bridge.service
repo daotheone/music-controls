@@ -1,0 +1,11 @@
+[Unit]
+Description=MPRIS bridge for the Sunbird music-controls plugin
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/mpris-bridge.py
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

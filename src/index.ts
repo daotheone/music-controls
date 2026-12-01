@@ -1,37 +1,47 @@
-// Spotify's player API, reached with the access token of the Spotify account connected to
-// Discord, the way Discord's own Spotify integration reaches it. Controls need Premium.
+// Any media player on Linux, through MPRIS. Plugins can't reach D-Bus, so mpris-bridge.py
+// serves the active player on loopback and this asks it over HTTP.
 
-const API = "https://api.spotify.com/v1/me/player";
 const LYRICS = "https://lrclib.net/api";
-const POLL_MS = 5_000;
+const DEFAULT_PORT = 7843;
+const POLL_MS = 2_000;
 const TICK_MS = 1_000;
-// How long to wait before asking again when Spotify isn't connected or refuses.
-const BACKOFF_MS = 5 * 60_000;
+// How long to wait before asking again when the bridge isn't running or refuses.
+const BACKOFF_MS = 15_000;
 const LYRICS_KEPT = 20;
 // How long to wait before asking LRCLIB again for a song it failed to answer for.
 const LYRICS_RETRY_MS = 60_000;
-// How long every request to a service waits after it answers 429. Phoenix's fetch doesn't
-// expose Retry-After, so these are conservative guesses.
-const SPOTIFY_PAUSE_MS = 30_000;
+// How long every request to LRCLIB waits after it answers 429. Phoenix's fetch doesn't
+// expose Retry-After, so this is a conservative guess.
 const LRCLIB_PAUSE_MS = 60_000;
-// The panels draw on desktop only; on phones nothing is polled or looked up.
-const DRAWS = phoenix.platform === "windows" || phoenix.platform === "linux" || phoenix.platform === "macos";
+// MPRIS is Linux's; elsewhere nothing is polled or looked up.
+const DRAWS = phoenix.platform === "linux";
 
-type Repeat = "off" | "context" | "track";
+// MPRIS's LoopStatus, in the order the repeat button steps through them.
+type Loop = "None" | "Playlist" | "Track";
+const LOOPS: readonly Loop[] = ["None", "Playlist", "Track"];
+const STATUSES: readonly unknown[] = ["Playing", "Paused", "Stopped"];
 
 interface Track {
-  id: string | null;
   name: string;
-  duration_ms: number;
-  artists: { name: string }[];
-  album?: { name: string };
+  // Null when the player doesn't say, like a live stream or many browser tabs.
+  duration_ms: number | null;
+  artists: string[];
+  album: string | null;
 }
 
 interface Player {
+  // The MPRIS bus name after `org.mpris.MediaPlayer2.`, and the app's own name for itself.
+  player: string;
+  identity: string;
   is_playing: boolean;
-  progress_ms: number | null;
-  shuffle_state: boolean;
-  repeat_state: Repeat;
+  rate: number;
+  progress_ms: number;
+  // Null when the player doesn't support it, which hides its button.
+  shuffle: boolean | null;
+  loop: Loop | null;
+  can_go_next: boolean;
+  can_go_previous: boolean;
+  can_seek: boolean;
   item: Track | null;
 }
 
@@ -40,66 +50,75 @@ interface Line {
   text: string;
 }
 
-// Guards for what Spotify, Discord and LRCLIB send, read as unknown.
+// Guards for what the bridge and LRCLIB send, read as unknown.
 
 type Fields = Record<string, unknown>;
 
 const isObject = (value: unknown): value is Fields =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const isName = (value: unknown): value is { name: string } => isObject(value) && typeof value.name === "string";
-const REPEATS: readonly unknown[] = ["off", "context", "track"] satisfies Repeat[];
+const isString = (value: unknown): value is string => typeof value === "string";
 
-// Null for no item or one that isn't a track (an episode); a track that doesn't read throws.
-function readTrack(value: unknown): Track | null {
+// `value` when it passes, null when absent, and a throw for anything else.
+function optional<T>(value: unknown, check: (value: unknown) => value is T, what: string): T | null {
   if (value === null || value === undefined) return null;
-  if (!isObject(value)) throw new Error("Spotify sent an item that isn't an object");
-  if (value.type !== "track") return null;
-  const { id, name, duration_ms, artists, album } = value;
-  if (
-    (id !== null && typeof id !== "string") ||
-    typeof name !== "string" ||
-    typeof duration_ms !== "number" ||
-    !Array.isArray(artists) ||
-    !artists.every(isName) ||
-    (album !== undefined && !isName(album))
-  ) {
-    throw new Error("Spotify sent a track this plugin can't read");
-  }
-  return { id, name, duration_ms, artists, album: album === undefined ? undefined : { name: album.name } };
+  if (!check(value)) throw new Error(`The bridge sent a ${what} this plugin can't read`);
+  return value;
 }
 
 function readPlayer(value: unknown): Player {
-  if (!isObject(value)) throw new Error("Spotify sent a player state that isn't an object");
-  const { is_playing, progress_ms, shuffle_state, repeat_state, item } = value;
+  if (!isObject(value)) throw new Error("The bridge sent a player state that isn't an object");
+  const { player, identity, status, rate, position_ms, title, artists } = value;
   if (
-    typeof is_playing !== "boolean" ||
-    (progress_ms !== null && typeof progress_ms !== "number") ||
-    typeof shuffle_state !== "boolean" ||
-    !REPEATS.includes(repeat_state)
+    !isString(player) ||
+    !isString(identity) ||
+    !STATUSES.includes(status) ||
+    typeof position_ms !== "number" ||
+    !isString(title) ||
+    !Array.isArray(artists) ||
+    !artists.every(isString)
   ) {
-    throw new Error("Spotify sent a player state this plugin can't read");
+    throw new Error("The bridge sent a player state this plugin can't read");
   }
-  // Episodes and ads come without a track, and show as nothing playing.
+  const duration_ms = optional(value.length_ms, (v): v is number => typeof v === "number", "length");
+  const album = optional(value.album, isString, "album");
+  // Nothing loaded shows as nothing playing.
+  const item = title || artists.length ? { name: title || identity, duration_ms, artists, album } : null;
   return {
-    is_playing,
-    progress_ms,
-    shuffle_state,
-    repeat_state: repeat_state as Repeat,
-    item: readTrack(item),
+    player,
+    identity,
+    is_playing: status === "Playing",
+    rate: typeof rate === "number" && rate > 0 ? rate : 1,
+    progress_ms: position_ms,
+    shuffle: optional(value.shuffle, (v): v is boolean => typeof v === "boolean", "shuffle state"),
+    loop: optional(value.loop, (v): v is Loop => LOOPS.includes(v as Loop), "loop state"),
+    can_go_next: value.can_go_next !== false,
+    can_go_previous: value.can_go_previous !== false,
+    can_seek: value.can_seek === true,
+    item,
   };
 }
 
 const settings = phoenix.settings.define({
-  showSpotifyControls: {
+  bridgePort: {
+    type: "number",
+    title: "Bridge port",
+    description: "The port mpris-bridge.py listens on (its --port)",
+    default: DEFAULT_PORT,
+    onChange: () => {
+      reported = undefined;
+      nextCheck = 0;
+    },
+  },
+  showControls: {
     type: "switch",
-    title: "Show Spotify controls",
-    description: "The player above your account (desktop only)",
+    title: "Show media controls",
+    description: "The player above your account",
     default: true,
     onChange: () => rebuild(),
   },
-  showSpotifyLyrics: {
+  showLyrics: {
     type: "switch",
-    title: "Show Spotify lyrics",
+    title: "Show lyrics",
     description: "The current line of the song's lyrics, next to the player",
     default: false,
     onChange: () => rebuild(),
@@ -137,7 +156,7 @@ const settings = phoenix.settings.define({
   idleTimeout: {
     type: "select",
     title: "Hide when idle",
-    description: "Hide the panels once Spotify has been paused or stopped this long",
+    description: "Hide the panels once playback has been paused or stopped this long",
     options: [
       { value: "0", label: "Never" },
       { value: "1", label: "After 1 minute" },
@@ -162,92 +181,56 @@ const settings = phoenix.settings.define({
   },
 });
 
-class SpotifyError extends Error { }
-// Spotify answered 429; every request waits out the pause.
-class RateLimited extends SpotifyError { }
+class BridgeError extends Error { }
 
-// Spotify access.
+// The bridge.
 
-let token: string | undefined;
-// The Discord account `token` came from, so a switch to another account fetches its own.
-let tokenFor: string | undefined;
-let spotifyPausedUntil = 0;
-
-async function freshToken(account: string | undefined): Promise<string> {
-  const connections = await phoenix.discord.get("/users/@me/connections");
-  if (!connections.ok) {
-    throw new SpotifyError(`Discord didn't list your connections (HTTP ${connections.status}).`);
-  }
-  const listed = connections.json<unknown>();
-  const spotify = (Array.isArray(listed) ? listed : []).find(
-    (c): c is { type: string; id: string } => isObject(c) && c.type === "spotify" && typeof c.id === "string",
-  );
-  if (!spotify) throw new SpotifyError("Connect Spotify in User Settings > Connections first.");
-  const path = `/users/@me/connections/spotify/${encodeURIComponent(spotify.id)}/access-token`;
-  const res = await phoenix.discord.get(path);
-  const body = res.ok ? res.json<unknown>() : undefined;
-  const fresh = isObject(body) && typeof body.access_token === "string" ? body.access_token : undefined;
-  if (!fresh) throw new SpotifyError(`Discord didn't hand out a Spotify token (HTTP ${res.status}).`);
-  token = fresh;
-  tokenFor = account;
-  return fresh;
+function bridgeUrl(route: string): string {
+  const port = Math.trunc(Number(settings.bridgePort)) || DEFAULT_PORT;
+  return `http://127.0.0.1:${port}${route}`;
 }
 
-async function request(method: string, route: string, retry = true): Promise<Phoenix.FetchResponse> {
-  if (Date.now() < spotifyPausedUntil) {
-    throw new RateLimited("Spotify is rate limiting, try again in a moment.");
+async function request(method: "GET" | "POST", route: string): Promise<Phoenix.FetchResponse> {
+  try {
+    // The bridge only answers requests carrying this header, so web pages can't drive it.
+    return await phoenix.fetch(bridgeUrl(route), { method, headers: { "x-music-controls": "1" } });
+  } catch (err) {
+    phoenix.log.info("music-controls: bridge unreachable:", err);
+    throw new BridgeError(`Can't reach mpris-bridge.py at ${bridgeUrl("")}. Is it running?`);
   }
-  const account = (await phoenix.discord.me())?.id;
-  if (tokenFor !== account) token = undefined;
-  const bearer = token ?? (await freshToken(account));
-  const res = await phoenix.fetch(API + route, {
-    method,
-    headers: { authorization: `Bearer ${bearer}` },
-    // Spotify answers 411 to a PUT or POST without a body.
-    body: method === "GET" ? undefined : {},
-  });
-  if (res.status === 429) spotifyPausedUntil = Date.now() + SPOTIFY_PAUSE_MS;
-  if (res.status === 401 && retry) {
-    token = undefined;
-    return request(method, route, false);
-  }
-  return res;
 }
 
-function failure(res: Phoenix.FetchResponse): SpotifyError {
-  if (res.status === 403) return new SpotifyError("Spotify only allows this with Premium.");
-  if (res.status === 404) return new SpotifyError("Nothing is playing. Start Spotify on a device first.");
-  if (res.status === 429) return new RateLimited("Spotify is rate limiting, try again in a moment.");
+function failure(res: Phoenix.FetchResponse): BridgeError {
   let detail = "";
   try {
     const body = res.json<unknown>();
-    const error = isObject(body) ? body.error : undefined;
-    if (isObject(error) && typeof error.message === "string") detail = error.message;
+    if (isObject(body) && isString(body.error)) detail = body.error;
   } catch {
     // Not JSON, the status says enough.
   }
-  return new SpotifyError(`Spotify said ${res.status}${detail ? `: ${detail}` : ""}.`);
+  return new BridgeError(detail || `The bridge said ${res.status}.`);
 }
 
-async function control(method: "PUT" | "POST", route: string) {
-  const res = await request(method, route);
+async function control(route: string) {
+  const res = await request("POST", route);
   if (!res.ok) throw failure(res);
 }
 
 async function fetchPlayer(): Promise<Player | null> {
-  const res = await request("GET", "");
+  const res = await request("GET", "/player");
+  // No player running.
   if (res.status === 204) return null;
   if (!res.ok) throw failure(res);
   return readPlayer(res.json<unknown>());
 }
 
 function message(err: unknown): string {
-  if (err instanceof SpotifyError) return err.message;
+  if (err instanceof BridgeError) return err.message;
   phoenix.log.error("music-controls:", err);
-  return "Something went wrong talking to Spotify, see the log.";
+  return "Something went wrong talking to the media player, see the log.";
 }
 
-// What Spotify last said, and when, so the position can run on between checks.
+// What the player last said, and when, so the position can run on between checks.
 
 let state: Player | null = null;
 let fetchedAt = 0;
@@ -267,8 +250,9 @@ function noteActivity() {
 function position(): number {
   if (!state?.item) return 0;
   // Clamped, so a clock set back doesn't run the position backwards.
-  const elapsed = state.is_playing ? Math.max(0, Date.now() - fetchedAt) : 0;
-  return Math.min(state.item.duration_ms, (state.progress_ms ?? 0) + elapsed);
+  const elapsed = state.is_playing ? Math.max(0, Date.now() - fetchedAt) * state.rate : 0;
+  const at = state.progress_ms + elapsed;
+  return state.item.duration_ms ? Math.min(state.item.duration_ms, at) : at;
 }
 
 // Refreshes overlap (a poll and the one after a button press), so only the newest one started
@@ -296,27 +280,29 @@ async function refresh(): Promise<boolean> {
 }
 
 const actions = {
-  toggle: () => control("PUT", state?.is_playing ? "/pause" : "/play"),
-  next: () => control("POST", "/next"),
+  toggle: () => control("/play-pause"),
+  next: () => control("/next"),
   previous: () =>
-    settings.previousButtonRestartsTrack && position() > 3000
-      ? control("PUT", "/seek?position_ms=0")
-      : control("POST", "/previous"),
-  shuffle: () => control("PUT", `/shuffle?state=${!state?.shuffle_state}`),
+    settings.previousButtonRestartsTrack && state?.can_seek && position() > 3000
+      ? control("/seek?position_ms=0")
+      : control("/previous"),
+  shuffle: () => control(`/shuffle?state=${!state?.shuffle}`),
   repeat: () => {
-    const order: Repeat[] = ["off", "context", "track"];
-    const now = order.indexOf(state?.repeat_state ?? "off");
-    return control("PUT", `/repeat?state=${order[(now + 1) % order.length]}`);
+    const now = LOOPS.indexOf(state?.loop ?? "None");
+    return control(`/loop?state=${LOOPS[(now + 1) % LOOPS.length]}`);
   },
 };
 
 function clock(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = String(total % 60).padStart(2, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
 }
 
 function artists(track: Track): string {
-  return track.artists.map((artist) => artist.name).join(", ");
+  return track.artists.join(", ");
 }
 
 // Lyrics, kept for the last few songs.
@@ -329,8 +315,10 @@ let shown: { key: string; lines: Line[] | null } | undefined;
 let lyricsFor: string | undefined;
 let lrclibPausedUntil = 0;
 
+// MPRIS track ids aren't stable across players (and browsers often send none), so a song is
+// known by what it is.
 function trackKey(track: Track): string {
-  return track.id ?? `${artists(track)} ${track.name}`;
+  return `${artists(track)} ${track.name} ${track.album ?? ""} ${track.duration_ms ?? ""}`;
 }
 
 interface LrcRecord {
@@ -385,29 +373,33 @@ async function fetchLyrics(track: Track): Promise<Line[] | null> {
   const key = trackKey(track);
   if (lyricsCache.has(key)) return lyricsCache.get(key) ?? null;
   const generation = cacheGeneration;
-  const artist = track.artists[0]?.name ?? "";
-  const seconds = track.duration_ms / 1000;
+  const artist = track.artists[0] ?? "";
+  const seconds = track.duration_ms ? track.duration_ms / 1000 : null;
   let record: LrcRecord | null = null;
   // An exact match on title, artist, album and length first, then a search, which finds
-  // songs whose album or length differ a little from Spotify's.
-  const exact = await lrclib(
-    `/get?${query({
-      artist_name: artist,
-      track_name: track.name,
-      album_name: track.album?.name ?? "",
-      duration: String(Math.round(seconds)),
-    })}`,
-  );
-  // 404 is LRCLIB's answer for no such song; anything else failing is LRCLIB's trouble, which
-  // is thrown rather than kept as the song having no lyrics.
-  if (exact.ok) record = readRecord(exact.json<unknown>());
-  else if (exact.status !== 404) throw new Error(`LRCLIB said ${exact.status}`);
+  // songs whose album or length differ a little from the player's. The exact match needs a
+  // length and an artist, which browsers often leave out.
+  if (artist && seconds !== null) {
+    const exact = await lrclib(
+      `/get?${query({
+        artist_name: artist,
+        track_name: track.name,
+        album_name: track.album ?? "",
+        duration: String(Math.round(seconds)),
+      })}`,
+    );
+    // 404 is LRCLIB's answer for no such song; anything else failing is LRCLIB's trouble,
+    // which is thrown rather than kept as the song having no lyrics.
+    if (exact.ok) record = readRecord(exact.json<unknown>());
+    else if (exact.status !== 404) throw new Error(`LRCLIB said ${exact.status}`);
+  }
   if (!record) {
-    const found = await lrclib(`/search?${query({ artist_name: artist, track_name: track.name })}`);
+    const search = artist ? query({ artist_name: artist, track_name: track.name }) : query({ q: track.name });
+    const found = await lrclib(`/search?${search}`);
     if (!found.ok) throw new Error(`LRCLIB said ${found.status}`);
     const hits = found.json<unknown>();
     if (!Array.isArray(hits)) throw new Error("LRCLIB sent search results that aren't a list");
-    const distance = (hit: LrcRecord) => Math.abs((hit.duration ?? 0) - seconds);
+    const distance = (hit: LrcRecord) => (seconds === null ? 0 : Math.abs((hit.duration ?? 0) - seconds));
     record =
       hits
         .map(readRecord)
@@ -434,7 +426,7 @@ let loads = 0;
 
 async function loadLyrics() {
   const track = state?.item;
-  if (!DRAWS || !track || !settings.showSpotifyLyrics) return;
+  if (!DRAWS || !track || !settings.showLyrics) return;
   const key = trackKey(track);
   if (key === lyricsFor || (key === failedFor && Date.now() < retryAt)) return;
   const mine = ++loads;
@@ -494,8 +486,8 @@ function press(run: () => Promise<void>) {
     void (async () => {
       try {
         await run();
-        // Spotify reports the new state a moment after it acts.
-        await phoenix.sleep(400);
+        // Players report the new state a moment after they act.
+        await phoenix.sleep(250);
         await refresh();
       } catch (err) {
         phoenix.ui.toast(message(err));
@@ -527,8 +519,12 @@ function marquee(text: string): string {
 }
 
 function playerText(track: Track): { title: string; subtitle: string } {
-  const album = track.album?.name;
-  return { title: track.name, subtitle: `by ${artists(track)}${album ? ` · on ${album}` : ""}` };
+  const parts: string[] = [];
+  if (track.artists.length) parts.push(`by ${artists(track)}`);
+  if (track.album) parts.push(`on ${track.album}`);
+  // Which app plays, since it may be a browser tab rather than a music player.
+  if (state) parts.push(`in ${state.identity}`);
+  return { title: track.name, subtitle: parts.join(" · ") };
 }
 
 function playerContent(): Phoenix.UserPanel | null {
@@ -541,30 +537,35 @@ function playerContent(): Phoenix.UserPanel | null {
     marqueeStep = 0;
   }
   const { title, subtitle } = playerText(track);
+  // Only the buttons the player supports.
+  const buttons: Phoenix.UserPanelButton[] = [];
+  if (state.shuffle !== null) {
+    buttons.push({ label: "Shuffle", icon: ICONS.shuffle, active: state.shuffle, onPress: press(actions.shuffle) });
+  }
+  if (state.can_go_previous || state.can_seek) {
+    buttons.push({ label: "Previous", icon: ICONS.previous, onPress: press(actions.previous) });
+  }
+  buttons.push({
+    label: state.is_playing ? "Pause" : "Play",
+    icon: state.is_playing ? ICONS.pause : ICONS.play,
+    onPress: press(actions.toggle),
+  });
+  if (state.can_go_next) buttons.push({ label: "Next", icon: ICONS.next, onPress: press(actions.next) });
+  if (state.loop !== null) {
+    buttons.push({
+      label: "Repeat",
+      icon: state.loop === "Track" ? ICONS.repeatOne : ICONS.repeat,
+      active: state.loop !== "None",
+      onPress: press(actions.repeat),
+    });
+  }
+  const length = track.duration_ms;
   return {
     title: marquee(title),
-    subtitle: marquee(subtitle),
-    progress: {
-      value: track.duration_ms > 0 ? at / track.duration_ms : 0,
-      start: clock(at),
-      end: clock(track.duration_ms),
-    },
-    buttons: [
-      { label: "Shuffle", icon: ICONS.shuffle, active: state.shuffle_state, onPress: press(actions.shuffle) },
-      { label: "Previous", icon: ICONS.previous, onPress: press(actions.previous) },
-      {
-        label: state.is_playing ? "Pause" : "Play",
-        icon: state.is_playing ? ICONS.pause : ICONS.play,
-        onPress: press(actions.toggle),
-      },
-      { label: "Next", icon: ICONS.next, onPress: press(actions.next) },
-      {
-        label: "Repeat",
-        icon: state.repeat_state === "track" ? ICONS.repeatOne : ICONS.repeat,
-        active: state.repeat_state !== "off",
-        onPress: press(actions.repeat),
-      },
-    ],
+    subtitle: subtitle ? marquee(subtitle) : undefined,
+    // A stream or a player that doesn't say how long the track is gets no bar.
+    progress: length ? { value: at / length, start: clock(at), end: clock(length) } : undefined,
+    buttons,
   };
 }
 
@@ -603,21 +604,21 @@ function draw() {
     lyricsPanel?.update(null);
     return;
   }
-  player?.update(settings.showSpotifyControls ? playerContent() : null);
-  lyricsPanel?.update(settings.showSpotifyLyrics ? lyricsContent() : null);
+  player?.update(settings.showControls ? playerContent() : null);
+  lyricsPanel?.update(settings.showLyrics ? lyricsContent() : null);
 }
 
 function rebuild() {
   player?.();
   lyricsPanel?.();
   const blank: Phoenix.UserPanel = { title: "" };
-  const add = (on: boolean) => (on ? phoenix.ui.addUserPanel(blank) : undefined);
+  const add = (on: boolean) => (on && DRAWS ? phoenix.ui.addUserPanel(blank) : undefined);
   if (settings.lyricsPosition === "above") {
-    lyricsPanel = add(settings.showSpotifyLyrics);
-    player = add(settings.showSpotifyControls);
+    lyricsPanel = add(settings.showLyrics);
+    player = add(settings.showControls);
   } else {
-    player = add(settings.showSpotifyControls);
-    lyricsPanel = add(settings.showSpotifyLyrics);
+    player = add(settings.showControls);
+    lyricsPanel = add(settings.showLyrics);
   }
   // Each stays hidden until there is something to show.
   player?.update(null);
@@ -626,7 +627,7 @@ function rebuild() {
   void loadLyrics().then(draw);
 }
 
-// One loop: asks Spotify every few seconds, and moves the progress and the lyric line on
+// One loop: asks the bridge every few seconds, and moves the progress and the lyric line on
 // every second in between.
 
 let running = true;
@@ -634,16 +635,17 @@ phoenix.onUnload(() => {
   running = false;
 });
 
+let nextCheck = 0;
+// What the last backoff was for, so a lasting problem is reported once.
+let reported: string | undefined;
+
 async function watch() {
   if (!DRAWS) {
-    phoenix.log.info("music-controls: the player only draws on desktop");
+    phoenix.log.info("music-controls: MPRIS is Linux only, so the player draws only on Linux");
     return;
   }
-  let nextCheck = 0;
-  // What the last backoff was for, so a lasting problem is reported once.
-  let reported: string | undefined;
   while (running) {
-    if (settings.showSpotifyControls || settings.showSpotifyLyrics) {
+    if (settings.showControls || settings.showLyrics) {
       if (Date.now() >= nextCheck) {
         nextCheck = Date.now() + POLL_MS;
         try {
@@ -652,18 +654,13 @@ async function watch() {
           state = null;
           noteActivity();
           draw();
-          // Rate limited: wait out the shared pause, quietly. Spotify not connected or
-          // refusing: say why, and ask again much later. Anything else, like Discord not
-          // having a session yet right after start, is retried soon.
-          if (err instanceof RateLimited) {
-            nextCheck = Math.max(nextCheck, spotifyPausedUntil);
-          } else if (err instanceof SpotifyError) {
-            nextCheck = Date.now() + BACKOFF_MS;
-            if (err.message !== reported) {
-              reported = err.message;
-              phoenix.log.warn("music-controls:", err.message);
-              phoenix.ui.toast(err.message);
-            }
+          // The bridge not running or refusing: say why once, and ask again a little later.
+          nextCheck = Date.now() + BACKOFF_MS;
+          const text = message(err);
+          if (text !== reported) {
+            reported = text;
+            phoenix.log.warn("music-controls:", text);
+            phoenix.ui.toast(text);
           }
         }
       } else if (state?.is_playing || idleSince !== null) {
@@ -686,7 +683,7 @@ async function scroll() {
     if (due < Date.now()) due = Date.now() + MARQUEE_MS;
     await phoenix.sleep(due - Date.now());
     const track = state?.item;
-    if (!player || !settings.showSpotifyControls || !track || idle()) continue;
+    if (!player || !settings.showControls || !track || idle()) continue;
     const { title, subtitle } = playerText(track);
     if (!overflows(title) && !overflows(subtitle)) continue;
     marqueeStep++;
